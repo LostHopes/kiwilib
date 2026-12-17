@@ -1,0 +1,20 @@
+[package]
+name = "kiwilib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "kiwilib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kiwilib"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+pulldown-cmark = "0.13"
+notify = "9.0"
+toml = "0.8"
+unicode-width = "0.2"
