@@ -1,0 +1,58 @@
+name: CI
+
+# Project CI for kiwilib (Rust binary crate, edition 2024).
+#
+# The commands below are this project's established fmt / lint / test / build
+# checks (cargo fmt --check, cargo clippy --all-targets -- -D warnings,
+# cargo test, cargo build --release). AGENTS.md is updated to record them.
+# Edition 2024 requires a recent stable toolchain, so CI installs the latest
+# stable release rather than a pinned MSRV.
+#
+# No secrets or external services are required.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+# Least privilege: only read access to the repository is needed.
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same ref (e.g. new pushes to a PR branch).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: fmt, clippy, test, release build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Stable Rust with rustfmt and clippy components (provided by the action).
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          components: rustfmt, clippy
+
+      # Caches ~/.cargo registry/git and target/ keyed by Cargo.lock and rustc.
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
