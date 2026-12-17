@@ -155,6 +155,10 @@ pub struct LoadedConfig {
     pub local_path: PathBuf,
     pub global_loaded: bool,
     pub local_loaded: bool,
+    /// Raw `vault` value from the global config (latest-vault record), if set.
+    pub global_vault: Option<String>,
+    /// Raw `vault` value from the launch-directory local config, if set.
+    pub local_vault: Option<String>,
 }
 
 impl LoadedConfig {
@@ -367,6 +371,17 @@ pub fn load_config(global_path: &Path, local_path: &Path) -> Result<LoadedConfig
         sources.push(local_path.to_path_buf());
     }
 
+    let global_vault = global
+        .as_ref()
+        .and_then(|p| p.vault.clone())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local_vault = local
+        .as_ref()
+        .and_then(|p| p.vault.clone())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
     let merged = local
         .clone()
         .unwrap_or_default()
@@ -379,6 +394,8 @@ pub fn load_config(global_path: &Path, local_path: &Path) -> Result<LoadedConfig
         local_path: local_path.to_path_buf(),
         global_loaded,
         local_loaded,
+        global_vault,
+        local_vault,
     })
 }
 
@@ -396,6 +413,13 @@ pub fn load_config_for_launch(launch_dir: &Path) -> Result<LoadedConfig, ConfigE
 /// crash never leaves a half-written config. Missing file => new minimal file.
 pub fn save_latest_vault(global_path: &Path, vault: &Path) -> Result<(), ConfigError> {
     update_vault_field(global_path, vault)
+}
+
+/// Record the latest vault in the default global config path.
+pub fn record_latest_vault(vault: &Path) -> Result<(), ConfigError> {
+    let global =
+        global_config_path().unwrap_or_else(|| PathBuf::from("~/.config/kiwilib/config.toml"));
+    save_latest_vault(&global, vault)
 }
 
 /// Picker `--local` save: write `vault` into `<vault>/.kiwilib/config.toml`.

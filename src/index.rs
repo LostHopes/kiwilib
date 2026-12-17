@@ -824,3 +824,51 @@ fn pick_candidate(
     }
     Some(candidates.remove(0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kiwilib_idx_{name}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn scan_ignores_non_md_files() {
+        let dir = temp_dir("non_md");
+        fs::write(dir.join("A.md"), "# A").unwrap();
+        fs::write(dir.join("image.png"), "bin").unwrap();
+        fs::write(dir.join("notes.txt"), "txt").unwrap();
+        fs::write(dir.join("noext"), "x").unwrap();
+        fs::write(dir.join("UPPER.MD"), "# Upper").unwrap();
+        let idx = open_vault(&dir).expect("open vault");
+        let mut ids: Vec<_> = idx.note_ids().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["A.md".to_string(), "UPPER.MD".to_string()]);
+    }
+
+    #[test]
+    fn apply_paths_ignores_non_md_changes() {
+        let dir = temp_dir("apply_non_md");
+        fs::write(dir.join("A.md"), "# A").unwrap();
+        let mut idx = open_vault(&dir).expect("open vault");
+        fs::write(dir.join("pic.png"), "bin").unwrap();
+        let report = idx.apply_paths(&[dir.join("pic.png")]);
+        assert!(!report.changed);
+        assert_eq!(idx.note_count(), 1);
+        assert!(idx.note("pic.png").is_none());
+    }
+}

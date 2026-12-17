@@ -16,6 +16,7 @@
 pub mod app;
 pub mod config;
 pub mod editor;
+pub mod graph;
 pub mod index;
 pub mod parse;
 pub mod preview;

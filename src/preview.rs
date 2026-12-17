@@ -731,10 +731,28 @@ impl<'a> Renderer<'a> {
         if !word.is_empty() {
             self.emit_word(&word, style);
         }
+        // Preserve a trailing space from the source text node. pulldown-cmark
+        // commonly emits the space before an inline link as a trailing space in
+        // the preceding Text event ("Sometext " + [Link]); dropping it collapses
+        // the word into the link label.
+        if pending_space {
+            self.emit_space(style);
+        }
     }
 
     fn emit_space(&mut self, style: Style) {
         if self.current_width == 0 || self.current_width == self.line_prefix_width {
+            return;
+        }
+        // Avoid introducing double spaces (can happen when source has trailing
+        // whitespace before an inline element and the next text also starts
+        // with whitespace).
+        if self
+            .current
+            .last()
+            .map(|s| s.content.ends_with(' '))
+            .unwrap_or(false)
+        {
             return;
         }
         if self.current_width + 1 > self.width {
@@ -920,9 +938,9 @@ fn level_number(level: HeadingLevel) -> u8 {
 fn heading_color(level: u8) -> Color {
     match level {
         1 => Color::Magenta,
-        2 => Color::Cyan,
+        2 => Color::LightMagenta,
         3 => Color::Green,
-        _ => Color::Blue,
+        _ => Color::LightBlue,
     }
 }
 

@@ -137,6 +137,8 @@ fn source_label_names_both_files() {
         local_path: PathBuf::from("/l/config.toml"),
         global_loaded: true,
         local_loaded: true,
+        global_vault: None,
+        local_vault: None,
     };
     let label = loaded.source_label();
     assert!(label.contains("/g/config.toml"));
@@ -153,6 +155,8 @@ fn source_label_defaults_when_no_files() {
         local_path: PathBuf::from("/l/config.toml"),
         global_loaded: false,
         local_loaded: false,
+        global_vault: None,
+        local_vault: None,
     };
     assert!(loaded.source_label().contains("defaults"));
 }
