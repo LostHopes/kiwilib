@@ -281,6 +281,19 @@ struct ListKind {
     next: u64,
 }
 
+/// One open list item. `prefix` starts as the marker (`- ` / `1. `, with any
+/// nesting indent) and is replaced by same-width spaces once a content line
+/// carrying the marker has been flushed, so continuation lines never emit a
+/// second marker. `has_content`/`emitted_line` distinguish a genuinely empty
+/// source item (emit its marker once) from a pending prefix left over after
+/// real content (discard it — emitting it would be a phantom marker).
+#[derive(Debug, Clone)]
+struct ItemState {
+    prefix: String,
+    has_content: bool,
+    emitted_line: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Mark {
     Paragraph,
@@ -316,7 +329,9 @@ struct Renderer<'a> {
     line_prefix_width: usize,
     quote_depth: usize,
     list_stack: Vec<ListKind>,
-    item_marker: Option<String>,
+    item_stack: Vec<ItemState>,
+    line_item_idx: Option<usize>,
+    line_item_prefix_width: usize,
     heading_level: Option<u8>,
     heading_text: String,
     heading_line: Option<usize>,
@@ -341,7 +356,9 @@ impl<'a> Renderer<'a> {
             line_prefix_width: 0,
             quote_depth: 0,
             list_stack: Vec::new(),
-            item_marker: None,
+            item_stack: Vec::new(),
+            line_item_idx: None,
+            line_item_prefix_width: 0,
             heading_level: None,
             heading_text: String::new(),
             heading_line: None,
@@ -535,10 +552,7 @@ impl<'a> Renderer<'a> {
                     self.push_blank();
                 }
             }
-            Mark::Item => {
-                self.newline();
-                self.item_marker = None;
-            }
+            Mark::Item => self.end_item(),
             Mark::Link {
                 target,
                 start_line,
@@ -616,7 +630,48 @@ impl<'a> Renderer<'a> {
         self.push_blank();
     }
 
+    /// Before a nested item starts, a still-pending outer marker (outer item
+    /// has produced no content line yet, e.g. `-\n  - b`) is a real source
+    /// item marker: flush it as a standalone marker line and mark the outer
+    /// item emitted so it is not re-emitted later. The inner item's prefix
+    /// (with its own nesting indent) then stands alone — prefixes are never
+    /// stacked. A pending continuation prefix after real content is simply
+    /// discarded.
+    fn flush_pending_item_marker(&mut self) {
+        if self.line_has_content() {
+            self.newline();
+            return;
+        }
+        if self.current_width == 0 {
+            return;
+        }
+        let pending_idx = self.line_item_idx;
+        let flush_standalone = pending_idx.is_some_and(|idx| {
+            self.item_stack
+                .get(idx)
+                .is_some_and(|item| !item.has_content && !item.emitted_line)
+        });
+        if flush_standalone {
+            let idx = pending_idx.expect("checked above");
+            let prefix_width = self.line_item_prefix_width;
+            if let Some(item) = self.item_stack.get_mut(idx) {
+                item.has_content = true;
+                item.emitted_line = true;
+                item.prefix = " ".repeat(prefix_width);
+            }
+            let spans = std::mem::take(&mut self.current);
+            self.lines.push(Line::from(spans));
+            self.current_width = 0;
+            self.line_prefix_width = 0;
+            self.line_item_idx = None;
+            self.line_item_prefix_width = 0;
+        } else {
+            self.clear_current_line();
+        }
+    }
+
     fn begin_item(&mut self) {
+        self.flush_pending_item_marker();
         let depth = self.list_stack.len().saturating_sub(1);
         let indent = "  ".repeat(depth);
         let marker = match self.list_stack.last_mut() {
@@ -627,7 +682,11 @@ impl<'a> Renderer<'a> {
             }
             _ => format!("{indent}- "),
         };
-        self.item_marker = Some(marker);
+        self.item_stack.push(ItemState {
+            prefix: marker,
+            has_content: false,
+            emitted_line: false,
+        });
         self.start_line();
     }
 
@@ -657,7 +716,27 @@ impl<'a> Renderer<'a> {
     }
 
     fn start_line(&mut self) {
+        // Idempotent for prefix-only lines: several callers (Paragraph start
+        // after `newline()`, heading/table-row starts, nested `begin_item`)
+        // call `start_line()` on a line that already carries a materialized
+        // prefix. Clearing it first prevents stacked prefixes ("- - text",
+        // "> > text"); a line that already has content keeps its spans and
+        // prefix untouched.
+        if self.line_has_content() {
+            return;
+        }
+        self.clear_current_line();
         let prefix = self.build_prefix();
+        self.line_item_idx = if self.item_stack.is_empty() {
+            None
+        } else {
+            Some(self.item_stack.len() - 1)
+        };
+        self.line_item_prefix_width = self
+            .item_stack
+            .last()
+            .map(|item| UnicodeWidthStr::width(item.prefix.as_str()))
+            .unwrap_or(0);
         if prefix.is_empty() {
             self.line_prefix_width = 0;
             return;
@@ -674,10 +753,82 @@ impl<'a> Renderer<'a> {
         for _ in 0..self.quote_depth {
             prefix.push_str("> ");
         }
-        if let Some(marker) = &self.item_marker {
-            prefix.push_str(marker);
+        if let Some(item) = self.item_stack.last() {
+            prefix.push_str(&item.prefix);
         }
         prefix
+    }
+
+    fn line_has_content(&self) -> bool {
+        self.current_width > self.line_prefix_width
+    }
+
+    fn clear_current_line(&mut self) {
+        self.current.clear();
+        self.current_width = 0;
+        self.line_prefix_width = 0;
+        self.line_item_idx = None;
+        self.line_item_prefix_width = 0;
+    }
+
+    /// Flush the pending line, which must carry content beyond its prefix.
+    /// Marks the owning item and switches its prefix to continuation spaces
+    /// so no later line of the same item repeats the marker.
+    fn flush_content_line(&mut self) {
+        if let Some(idx) = self.line_item_idx
+            && let Some(item) = self.item_stack.get_mut(idx)
+        {
+            item.has_content = true;
+            item.emitted_line = true;
+            item.prefix = " ".repeat(self.line_item_prefix_width);
+        }
+        let spans = std::mem::take(&mut self.current);
+        self.lines.push(Line::from(spans));
+        self.current_width = 0;
+        self.line_prefix_width = 0;
+        self.line_item_idx = None;
+        self.line_item_prefix_width = 0;
+    }
+
+    /// End a list item. A pending content line is flushed; a genuinely empty
+    /// item emits its marker exactly once; a prefix-only line left pending
+    /// after real content is discarded (it is not a source item).
+    fn end_item(&mut self) {
+        let has_content_line = self.line_has_content();
+        let (item_has_content, item_emitted) = self
+            .item_stack
+            .last()
+            .map(|item| (item.has_content, item.emitted_line))
+            .unwrap_or((false, false));
+        let mut emitted_marker_line = false;
+        if has_content_line {
+            self.flush_content_line();
+        } else if !item_has_content && !item_emitted {
+            if !self.current.is_empty() {
+                let spans = std::mem::take(&mut self.current);
+                self.lines.push(Line::from(spans));
+                emitted_marker_line = true;
+            } else {
+                let prefix = self.build_prefix();
+                if !prefix.is_empty() {
+                    self.lines.push(Line::from(Span::styled(
+                        prefix,
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                    emitted_marker_line = true;
+                }
+            }
+            self.clear_current_line();
+        } else {
+            self.clear_current_line();
+        }
+        let finished_has_content =
+            has_content_line || item_has_content || item_emitted || emitted_marker_line;
+        self.item_stack.pop();
+        if finished_has_content && let Some(parent) = self.item_stack.last_mut() {
+            parent.has_content = true;
+        }
+        self.start_line();
     }
 
     fn push_blank(&mut self) {
@@ -698,10 +849,21 @@ impl<'a> Renderer<'a> {
     }
 
     fn newline(&mut self) {
-        let spans = std::mem::take(&mut self.current);
-        self.lines.push(Line::from(spans));
-        self.current_width = 0;
-        self.line_prefix_width = 0;
+        if self.line_has_content() {
+            self.flush_content_line();
+        } else if self.current.is_empty() {
+            // Intentional blank line (e.g. hard break, blank code line).
+            self.lines.push(Line::default());
+            self.current_width = 0;
+            self.line_prefix_width = 0;
+            self.line_item_idx = None;
+            self.line_item_prefix_width = 0;
+        } else {
+            // Prefix-only pending line: no content was emitted on it, so it
+            // must not become a (phantom) marker line. Drop it; the next
+            // content re-materializes the prefix via `start_line`.
+            self.clear_current_line();
+        }
         self.start_line();
     }
 
@@ -774,13 +936,33 @@ impl<'a> Renderer<'a> {
 
     fn push_code_text(&mut self, text: &str) {
         let style = code_style();
-        let mut first = true;
-        for line in text.split('\n') {
-            if !first {
-                self.newline();
+        let segments: Vec<&str> = text.split('\n').collect();
+        let last_idx = segments.len().saturating_sub(1);
+        for (i, line) in segments.iter().enumerate() {
+            if i > 0 {
+                // Flush the previous segment's line without `newline()`'s
+                // blank-line-on-empty behavior, which would double-count
+                // explicitly emitted blank code lines.
+                if self.line_has_content() {
+                    self.flush_content_line();
+                } else if !self.current.is_empty() {
+                    self.clear_current_line();
+                }
+                self.start_line();
             }
-            first = false;
             if line.is_empty() {
+                if i < last_idx {
+                    // Interior blank code line: emit it explicitly. The
+                    // final segment (after a trailing '\n') is a terminator,
+                    // not a blank line, and is skipped. Re-materializing the
+                    // prefix afterwards means the next segment's flush above
+                    // discards it instead of emitting a phantom marker.
+                    self.clear_current_line();
+                    self.lines.push(Line::default());
+                    if !self.build_prefix().is_empty() {
+                        self.start_line();
+                    }
+                }
                 continue;
             }
             self.push_code_line(line, style);
