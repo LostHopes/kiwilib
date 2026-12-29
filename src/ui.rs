@@ -17,6 +17,7 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Circle, Context, Line as CanvasLine};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{self, Config, LoadedConfig};
 use crate::graph::{self, ClusterMode, Dir, GraphData, GraphFilters, GraphSimulation, GraphView};
@@ -27,13 +28,16 @@ use crate::watcher::WatcherHandle;
 const MIN_WIDTH: u16 = 40;
 const MIN_HEIGHT: u16 = 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pane {
     Files,
     Preview,
     Graph,
     Backlinks,
 }
+
+/// Cycle order used by Tab/Shift+Tab and focus-after-hide.
+pub const ALL_PANES: [Pane; 4] = [Pane::Files, Pane::Preview, Pane::Graph, Pane::Backlinks];
 
 impl Pane {
     fn next(self) -> Self {
@@ -52,6 +56,93 @@ impl Pane {
             Pane::Backlinks => Pane::Graph,
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pane::Files => "Files",
+            Pane::Preview => "Preview",
+            Pane::Graph => "Graph",
+            Pane::Backlinks => "Backlinks",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Pane::Files => 0,
+            Pane::Preview => 1,
+            Pane::Graph => 2,
+            Pane::Backlinks => 3,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        ALL_PANES.get(index).copied()
+    }
+}
+
+/// Visible set implied by a hidden set.
+pub fn visible_pane_set(hidden: &BTreeSet<Pane>) -> BTreeSet<Pane> {
+    ALL_PANES
+        .into_iter()
+        .filter(|pane| !hidden.contains(pane))
+        .collect()
+}
+
+/// Next visible pane after `current` in cycle order (wrapping). Returns
+/// `current` itself when it is the only visible pane.
+pub fn next_visible_pane(current: Pane, visible: &BTreeSet<Pane>) -> Pane {
+    if visible.is_empty() {
+        return current;
+    }
+    let mut candidate = current;
+    for _ in 0..ALL_PANES.len() {
+        candidate = candidate.next();
+        if visible.contains(&candidate) {
+            return candidate;
+        }
+    }
+    current
+}
+
+/// Previous visible pane before `current` in cycle order (wrapping).
+pub fn prev_visible_pane(current: Pane, visible: &BTreeSet<Pane>) -> Pane {
+    if visible.is_empty() {
+        return current;
+    }
+    let mut candidate = current;
+    for _ in 0..ALL_PANES.len() {
+        candidate = candidate.prev();
+        if visible.contains(&candidate) {
+            return candidate;
+        }
+    }
+    current
+}
+
+/// Pure visibility toggle: updates hidden set, focus (only when the focused
+/// panel is hidden), and maximize (ends when the maximized panel is hidden).
+/// Err is the last-visible-panel guard message.
+pub fn toggle_panel_visibility_in_set(
+    hidden: &mut BTreeSet<Pane>,
+    focus: &mut Pane,
+    maximized: &mut Option<Pane>,
+    pane: Pane,
+) -> Result<(), String> {
+    if hidden.contains(&pane) {
+        hidden.remove(&pane);
+        return Ok(());
+    }
+    if visible_pane_set(hidden).len() <= 1 {
+        return Err("Cannot hide the last visible panel".to_string());
+    }
+    hidden.insert(pane);
+    if *maximized == Some(pane) {
+        *maximized = None;
+    }
+    if *focus == pane {
+        *focus = next_visible_pane(pane, &visible_pane_set(hidden));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +166,9 @@ pub enum Overlay {
         link_index: usize,
         path: PathBuf,
         display: String,
+    },
+    Panels {
+        message: Option<String>,
     },
 }
 
@@ -272,6 +366,10 @@ pub struct App {
 
     pub focus: Pane,
     pub overlay: Option<Overlay>,
+    /// Session-only hidden panels (v1.1 §3.4); empty at startup.
+    pub hidden_panels: BTreeSet<Pane>,
+    /// Session-only maximized panel (v1.1 §3.2); equals `focus` while set.
+    pub maximized_panel: Option<Pane>,
 
     pub files_state: ListState,
     pub file_rows: Vec<FileRow>,
@@ -292,6 +390,9 @@ pub struct App {
     pub graph_cluster: ClusterMode,
     pub graph_minimap: bool,
     pub graph_last_area: Rect,
+    /// One-shot initial framing: consumed by the first `draw_graph` (which
+    /// knows the real pane rect), never re-armed by hide/show or reloads.
+    pub graph_needs_initial_fit: bool,
     pub last_layout_area: Rect,
 
     pub pending_g: Option<Instant>,
@@ -323,6 +424,8 @@ impl App {
             watcher: None,
             watcher_error: None,
             focus: Pane::Files,
+            hidden_panels: BTreeSet::new(),
+            maximized_panel: None,
             overlay: Some(Overlay::Picker {
                 input: String::new(),
                 selected: 0,
@@ -347,6 +450,7 @@ impl App {
             graph_cluster: ClusterMode::Tag,
             graph_minimap: false,
             graph_last_area: Rect::default(),
+            graph_needs_initial_fit: true,
             pending_g: None,
             status: String::new(),
             status_is_error: false,
@@ -382,6 +486,8 @@ impl App {
             watcher,
             watcher_error,
             focus: Pane::Files,
+            hidden_panels: BTreeSet::new(),
+            maximized_panel: None,
             overlay: None,
             files_state: ListState::default(),
             file_rows: Vec::new(),
@@ -401,6 +507,7 @@ impl App {
             graph_cluster: ClusterMode::Tag,
             graph_minimap: false,
             graph_last_area: Rect::default(),
+            graph_needs_initial_fit: true,
             pending_g: None,
             status: String::new(),
             status_is_error: false,
@@ -433,6 +540,154 @@ impl App {
 
     pub fn vim(&self) -> bool {
         self.config.vim_navigation
+    }
+
+    pub fn visible_panels(&self) -> BTreeSet<Pane> {
+        visible_pane_set(&self.hidden_panels)
+    }
+
+    pub fn is_visible(&self, pane: Pane) -> bool {
+        !self.hidden_panels.contains(&pane)
+    }
+
+    /// Toggle a panel's visibility (last visible panel is guarded).
+    pub fn toggle_panel_visibility(&mut self, pane: Pane) -> Result<(), String> {
+        let result = toggle_panel_visibility_in_set(
+            &mut self.hidden_panels,
+            &mut self.focus,
+            &mut self.maximized_panel,
+            pane,
+        );
+        match &result {
+            Ok(()) => {
+                let state = if self.hidden_panels.contains(&pane) {
+                    "hidden"
+                } else {
+                    "shown"
+                };
+                self.set_status(format!("{} {state} (v panels)", pane.label()), false);
+            }
+            Err(message) => self.set_status(message.clone(), true),
+        }
+        result
+    }
+
+    fn toggle_panel_from_overlay(&mut self, pane: Pane) {
+        let result = self.toggle_panel_visibility(pane);
+        let message = match &result {
+            Ok(()) => None,
+            Err(message) => Some(message.clone()),
+        };
+        if matches!(self.overlay, Some(Overlay::Panels { .. })) {
+            self.overlay = Some(Overlay::Panels { message });
+        }
+    }
+
+    /// `z` from a root pane, or a title-bar maximize/restore click for `pane`.
+    pub fn toggle_maximize_pane(&mut self, pane: Pane) {
+        if self.visible_panels().len() <= 1 {
+            return;
+        }
+        self.focus = pane;
+        if self.maximized_panel == Some(pane) {
+            self.maximized_panel = None;
+            self.set_status(
+                format!("Restored layout (z maximize {})", pane.label()),
+                false,
+            );
+        } else {
+            self.maximized_panel = Some(pane);
+            self.set_status(format!("Maximized {} (z restore)", pane.label()), false);
+        }
+    }
+
+    pub fn toggle_maximize(&mut self) {
+        let pane = self.focus;
+        self.toggle_maximize_pane(pane);
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let visible = self.visible_panels();
+        self.focus = if forward {
+            next_visible_pane(self.focus, &visible)
+        } else {
+            prev_visible_pane(self.focus, &visible)
+        };
+        if self.maximized_panel.is_some() {
+            self.maximized_panel = Some(self.focus);
+        }
+    }
+
+    /// Note file that `E` (or a title-bar edit click) would open for `pane`.
+    pub fn edit_target_for(&self, pane: Pane) -> Option<PathBuf> {
+        let index = self.index.as_ref()?;
+        let id = match pane {
+            Pane::Files => match self.selected_file_row().map(|r| &r.kind) {
+                Some(FileRowKind::Note { id }) => id.clone(),
+                _ => return None,
+            },
+            Pane::Preview => self.selected_note.clone()?,
+            Pane::Graph => {
+                let selected = self.graph_selected.as_ref()?;
+                if selected.starts_with("unresolved:") {
+                    return None;
+                }
+                selected.clone()
+            }
+            Pane::Backlinks => {
+                let backlinks = self.current_backlinks();
+                let selected = self.backlinks_state.selected()?;
+                backlinks.get(selected)?.clone()
+            }
+        };
+        index.note(&id).map(|note| note.abs_path.clone())
+    }
+
+    fn no_edit_target_message(&self, pane: Pane) -> String {
+        match pane {
+            Pane::Files => {
+                if matches!(
+                    self.selected_file_row().map(|r| &r.kind),
+                    Some(FileRowKind::Dir { .. })
+                ) {
+                    "No editable note: selected Files row is a directory".to_string()
+                } else {
+                    "No editable note in Files (no note selected)".to_string()
+                }
+            }
+            Pane::Preview => "No editable note in Preview (no note open)".to_string(),
+            Pane::Graph => {
+                if self
+                    .graph_selected
+                    .as_deref()
+                    .map(|id| id.starts_with("unresolved:"))
+                    .unwrap_or(false)
+                {
+                    "No editable note: selected Graph node is unresolved".to_string()
+                } else {
+                    "No editable note in Graph (no note selected)".to_string()
+                }
+            }
+            Pane::Backlinks => "No editable note in Backlinks (no note selected)".to_string(),
+        }
+    }
+
+    /// Universal `E` for `pane`; no target shows a status message and
+    /// launches/creates nothing.
+    pub fn universal_edit_for(&mut self, pane: Pane) -> Action {
+        match self.edit_target_for(pane) {
+            Some(path) => Action::OpenEditor(path),
+            None => {
+                let message = self.no_edit_target_message(pane);
+                self.set_status(message, false);
+                Action::None
+            }
+        }
+    }
+
+    pub fn universal_edit(&mut self) -> Action {
+        let pane = self.focus;
+        self.universal_edit_for(pane)
     }
 
     fn rebuild_file_rows(&mut self) {
@@ -695,10 +950,30 @@ impl App {
         let new_ids: Vec<String> = self.graph_data.nodes.iter().map(|n| n.id.clone()).collect();
         let topology_changed = old_ids != new_ids || old_edges_len != self.graph_data.edges.len();
         self.graph_sim.update_graph(&self.graph_data);
-        if topology_changed {
-            // Frame visible nodes so offscreen nodes are not mistaken as missing.
+        if topology_changed && let Some(rect) = self.graph_currently_displayed() {
+            // Frame visible nodes so offscreen nodes are not mistaken as
+            // missing — but only when Graph is actually on screen. Auto-fit
+            // against a hidden pane's stale/zero rect would destroy the
+            // user's zoom/pan (e.g. after an editor-exit reload while Graph
+            // is hidden or another pane is maximized).
+            self.graph_last_area = rect;
             self.graph_auto_fit();
         }
+    }
+
+    /// Current on-screen Graph rect from the last drawn layout, if Graph is
+    /// visible and not occluded by maximize. `None` before the first draw.
+    fn graph_currently_displayed(&self) -> Option<Rect> {
+        if self.last_layout_area.width == 0 || self.last_layout_area.height == 0 {
+            return None;
+        }
+        let layout = compute_layout_with(
+            self.last_layout_area,
+            &self.visible_panels(),
+            self.maximized_panel,
+        );
+        let graph = layout.graph;
+        (graph.width > 0 && graph.height > 0).then_some(graph)
     }
 
     pub fn open_note(&mut self, id: &str, heading: Option<&str>) {
@@ -710,6 +985,12 @@ impl App {
         if !exists {
             self.set_status(format!("Note not found: {id}"), true);
             return;
+        }
+        // Cross-pane navigation reveals Preview (v1.1 §3.4); while maximize
+        // is active the destination becomes the maximized panel (§3.2).
+        self.hidden_panels.remove(&Pane::Preview);
+        if self.maximized_panel.is_some() {
+            self.maximized_panel = Some(Pane::Preview);
         }
         self.selected_note = Some(id.to_string());
         if self.file_rows.is_empty() {
@@ -787,10 +1068,7 @@ impl App {
                 }
                 self.handle_key(key)
             }
-            Event::Mouse(me) => {
-                self.handle_mouse(me);
-                Action::None
-            }
+            Event::Mouse(me) => self.handle_mouse(me),
             Event::Resize(_, _) => Action::None,
             _ => Action::None,
         }
@@ -825,11 +1103,11 @@ impl App {
                 return Action::None;
             }
             (KeyModifiers::NONE, KeyCode::Tab) => {
-                self.focus = self.focus.next();
+                self.cycle_focus(true);
                 return Action::None;
             }
             (KeyModifiers::SHIFT, KeyCode::BackTab) | (_, KeyCode::BackTab) => {
-                self.focus = self.focus.prev();
+                self.cycle_focus(false);
                 return Action::None;
             }
             (KeyModifiers::NONE, KeyCode::Esc) => {
@@ -848,6 +1126,18 @@ impl App {
             (KeyModifiers::NONE, KeyCode::Char('r')) => {
                 self.manual_rescan();
                 return Action::None;
+            }
+            (KeyModifiers::NONE, KeyCode::Char('z')) => {
+                self.toggle_maximize();
+                return Action::None;
+            }
+            (KeyModifiers::NONE, KeyCode::Char('v')) => {
+                self.overlay = Some(Overlay::Panels { message: None });
+                return Action::None;
+            }
+            (KeyModifiers::SHIFT, KeyCode::Char('E'))
+            | (KeyModifiers::NONE, KeyCode::Char('E')) => {
+                return self.universal_edit();
             }
             _ => {}
         }
@@ -951,6 +1241,29 @@ impl App {
                     }
                     _ => {
                         self.overlay = Some(Overlay::QuickOpen { query, selected });
+                    }
+                }
+                Action::None
+            }
+            Overlay::Panels { message } => {
+                match (key.modifiers, key.code) {
+                    (KeyModifiers::NONE, KeyCode::Esc)
+                    | (KeyModifiers::NONE, KeyCode::Char('q')) => {
+                        self.overlay = None;
+                    }
+                    (KeyModifiers::NONE, KeyCode::Char(digit @ '1'..='4')) => {
+                        let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
+                        if let Some(pane) = Pane::from_index(index) {
+                            self.overlay = Some(Overlay::Panels {
+                                message: message.clone(),
+                            });
+                            self.toggle_panel_from_overlay(pane);
+                        } else {
+                            self.overlay = Some(Overlay::Panels { message });
+                        }
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::Panels { message });
                     }
                 }
                 Action::None
@@ -1818,6 +2131,7 @@ impl App {
         self.preview = None;
         self.preview_scroll = 0;
         self.graph_selected = None;
+        self.graph_needs_initial_fit = true;
         self.refresh_files_keep_selection(None);
         self.rebuild_graph();
         if record_latest {
@@ -1852,6 +2166,19 @@ impl App {
     }
 
     pub fn reload_after_editor_exit(&mut self, edited_path: &Path) {
+        // Snapshot by identity (not index) so the reload below — which
+        // re-selects the current note row and clamps list selections by
+        // index — cannot silently move the user's Files row (incl.
+        // directory selections), Backlinks row, or graph view. Items that
+        // no longer exist simply are not restored (existing fallback).
+        let files_row_snapshot = self.selected_file_row().map(|r| r.kind.clone());
+        let backlink_snapshot = self
+            .backlinks_state
+            .selected()
+            .and_then(|sel| self.current_backlinks().get(sel).cloned());
+        let (zoom_snapshot, pan_x_snapshot, pan_y_snapshot) =
+            (self.graph_zoom, self.graph_pan_x, self.graph_pan_y);
+
         let mut warnings: Vec<String> = Vec::new();
         if let Some(index) = &mut self.index {
             let report = index.apply_paths(std::slice::from_ref(&edited_path.to_path_buf()));
@@ -1872,17 +2199,81 @@ impl App {
         self.refresh_files_keep_selection(selected);
         self.refresh_preview(true);
         self.rebuild_graph();
+
+        // Restore identity-based selections where the item still exists.
+        // (Preview scroll is already preserved by anchor in refresh_preview;
+        // occurrence-index anchoring for duplicated identical lines is
+        // deferred: `anchor_text` returns only the line text, and changing
+        // that contract touches watcher/manual-rescan paths too.)
+        if let Some(kind) = &files_row_snapshot {
+            let restored = match kind {
+                FileRowKind::Dir { path } => self
+                    .file_rows
+                    .iter()
+                    .position(|r| matches!(&r.kind, FileRowKind::Dir { path: p } if p == path)),
+                FileRowKind::Note { id } => self
+                    .file_rows
+                    .iter()
+                    .position(|r| matches!(&r.kind, FileRowKind::Note { id: n } if n == id)),
+            };
+            if let Some(pos) = restored {
+                self.files_state.select(Some(pos));
+            }
+        }
+        if let Some(id) = &backlink_snapshot
+            && let Some(pos) = self.current_backlinks().iter().position(|b| b == id)
+        {
+            self.backlinks_state.select(Some(pos));
+        }
+        self.graph_zoom = zoom_snapshot;
+        self.graph_pan_x = pan_x_snapshot;
+        self.graph_pan_y = pan_y_snapshot;
+        // The restored view wins over any pending one-shot initial fit.
+        self.graph_needs_initial_fit = false;
     }
 
-    pub fn handle_mouse(&mut self, me: MouseEvent) {
-        if self.overlay.is_some() {
-            return;
+    pub fn handle_mouse(&mut self, me: MouseEvent) -> Action {
+        if matches!(self.overlay, Some(Overlay::Panels { .. })) {
+            return self.handle_panels_mouse(me);
         }
-        let layout = compute_layout(self.last_layout_area);
+        if self.overlay.is_some() {
+            return Action::None;
+        }
+        let visible = self.visible_panels();
+        let layout = compute_layout_with(self.last_layout_area, &visible, self.maximized_panel);
         let pos = Position {
             x: me.column,
             y: me.row,
         };
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            // Status-line Panels control (reachable with panels hidden).
+            if rect_contains(status_panels_rect(layout.status), pos) {
+                self.overlay = Some(Overlay::Panels { message: None });
+                return Action::None;
+            }
+            // Title-bar controls: checked before any pane content action so
+            // they never trigger focus/selection on pane content.
+            for pane in ALL_PANES {
+                let pane_area = layout.area_for(pane);
+                if !title_controls_drawn(pane_area) {
+                    continue;
+                }
+                if rect_contains(title_maximize_rect(pane_area), pos) {
+                    self.toggle_maximize_pane(pane);
+                    return Action::None;
+                }
+                if rect_contains(title_edit_rect(pane_area), pos) {
+                    let previous_focus = self.focus;
+                    self.focus = pane;
+                    let action = self.universal_edit_for(pane);
+                    if action == Action::None {
+                        // Disabled/no-target edit: don't steal focus.
+                        self.focus = previous_focus;
+                    }
+                    return action;
+                }
+            }
+        }
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let pane = pane_at(layout, pos);
@@ -1942,6 +2333,27 @@ impl App {
             }
             _ => {}
         }
+        Action::None
+    }
+
+    fn handle_panels_mouse(&mut self, me: MouseEvent) -> Action {
+        if !matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return Action::None;
+        }
+        let popup = panels_overlay_rect(self.last_layout_area);
+        let inner = inner_area(popup);
+        let pos = Position {
+            x: me.column,
+            y: me.row,
+        };
+        if !rect_contains(inner, pos) {
+            return Action::None;
+        }
+        let index = (pos.y - inner.y) as usize;
+        if let Some(pane) = Pane::from_index(index) {
+            self.toggle_panel_from_overlay(pane);
+        }
+        Action::None
     }
 
     fn click_files(&mut self, area: Rect, pos: Position, double: bool) {
@@ -2087,35 +2499,190 @@ pub struct LayoutAreas {
 }
 
 pub fn compute_layout(area: Rect) -> LayoutAreas {
+    compute_layout_with(area, &visible_pane_set(&BTreeSet::new()), None)
+}
+
+/// Layout for a given visible set / maximized panel (v1.1 §3.2/§3.4).
+/// Hidden (or non-maximized-while-maximized) panes get a zero-size rect:
+/// no gap, no placeholder, no hit area. Visible column groups keep their
+/// original proportions (Files 22, Preview 43, right column 35) renormalized
+/// over the groups present; a lone right-column pane takes its full height.
+pub fn compute_layout_with(
+    area: Rect,
+    visible: &BTreeSet<Pane>,
+    maximized: Option<Pane>,
+) -> LayoutAreas {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(1)])
         .split(area);
     let main = chunks[0];
     let status = chunks[1];
+    let mut areas = LayoutAreas {
+        files: Rect::default(),
+        preview: Rect::default(),
+        graph: Rect::default(),
+        backlinks: Rect::default(),
+        status,
+    };
+    if let Some(pane) = maximized
+        && visible.contains(&pane)
+    {
+        *areas.area_mut(pane) = main;
+        return areas;
+    }
+    let has_files = visible.contains(&Pane::Files);
+    let has_preview = visible.contains(&Pane::Preview);
+    let has_right = visible.contains(&Pane::Graph) || visible.contains(&Pane::Backlinks);
+    // Column groups in display order: (original percentage, is-right-column).
+    // Record each group's column index as it is pushed so assignment below is
+    // direct (never inferred from rect contents).
+    let mut columns: Vec<(u16, bool)> = Vec::new();
+    let (mut files_col, mut preview_col, mut right_col) = (None, None, None);
+    if has_files {
+        files_col = Some(columns.len());
+        columns.push((22, false));
+    }
+    if has_preview {
+        preview_col = Some(columns.len());
+        columns.push((43, false));
+    }
+    if has_right {
+        right_col = Some(columns.len());
+        columns.push((35, true));
+    }
+    if columns.is_empty() {
+        return areas;
+    }
+    let total: u16 = columns.iter().map(|(pct, _)| pct).sum();
+    let mut constraints: Vec<Constraint> = Vec::new();
+    let mut assigned: u16 = 0;
+    for (idx, (pct, _)) in columns.iter().enumerate() {
+        let share = if idx + 1 == columns.len() {
+            100 - assigned
+        } else {
+            (pct * 100 / total).max(1)
+        };
+        assigned += share;
+        constraints.push(Constraint::Percentage(share));
+    }
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(22),
-            Constraint::Percentage(43),
-            Constraint::Percentage(35),
-        ])
+        .constraints(constraints)
         .split(main);
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(cols[2]);
-    LayoutAreas {
-        files: cols[0],
-        preview: cols[1],
-        graph: right[0],
-        backlinks: right[1],
-        status,
+    if let Some(idx) = files_col {
+        areas.files = cols[idx];
+    }
+    if let Some(idx) = preview_col {
+        areas.preview = cols[idx];
+    }
+    if let Some(idx) = right_col {
+        let has_graph = visible.contains(&Pane::Graph);
+        let has_backlinks = visible.contains(&Pane::Backlinks);
+        if has_graph && has_backlinks {
+            let right = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                .split(cols[idx]);
+            areas.graph = right[0];
+            areas.backlinks = right[1];
+        } else if has_graph {
+            areas.graph = cols[idx];
+        } else {
+            areas.backlinks = cols[idx];
+        }
+    }
+    areas
+}
+
+impl LayoutAreas {
+    pub fn area_for(&self, pane: Pane) -> Rect {
+        match pane {
+            Pane::Files => self.files,
+            Pane::Preview => self.preview,
+            Pane::Graph => self.graph,
+            Pane::Backlinks => self.backlinks,
+        }
+    }
+
+    fn area_mut(&mut self, pane: Pane) -> &mut Rect {
+        match pane {
+            Pane::Files => &mut self.files,
+            Pane::Preview => &mut self.preview,
+            Pane::Graph => &mut self.graph,
+            Pane::Backlinks => &mut self.backlinks,
+        }
     }
 }
 
 fn inner_area(area: Rect) -> Rect {
     Block::default().borders(Borders::ALL).inner(area)
+}
+
+/// Title-bar controls "[z] [E]" drawn at the right of a pane's top border:
+/// 3 cells each plus one space, ending one cell (the corner) from the edge.
+/// Drawing and hit-testing must agree: controls exist only when this
+/// predicate holds, and their rects are clamped inside the pane.
+fn title_controls_drawn(area: Rect) -> bool {
+    area.width >= 10 && area.height >= 2
+}
+
+fn title_controls_origin(area: Rect) -> u16 {
+    area.x + area.width.saturating_sub(8)
+}
+
+pub fn title_maximize_rect(area: Rect) -> Rect {
+    if !title_controls_drawn(area) {
+        return Rect::default();
+    }
+    Rect {
+        x: title_controls_origin(area),
+        y: area.y,
+        width: 3,
+        height: 1,
+    }
+}
+
+pub fn title_edit_rect(area: Rect) -> Rect {
+    if !title_controls_drawn(area) {
+        return Rect::default();
+    }
+    Rect {
+        x: title_controls_origin(area) + 4,
+        y: area.y,
+        width: 3,
+        height: 1,
+    }
+}
+
+/// Clickable "[Panels]" control at the right end of the status line.
+pub fn status_panels_rect(area: Rect) -> Rect {
+    let width = 8.min(area.width);
+    Rect {
+        x: area.x + area.width.saturating_sub(width),
+        y: area.y,
+        width,
+        height: 1.min(area.height),
+    }
+}
+
+/// Popup rect for the Panels overlay (shared by drawing and mouse handling
+/// so clickable rows always match the rendered rows). Height is at least 9
+/// (clamped to the frame) so that at the minimum 40x12 size all four rows,
+/// the hint, and a guard message fit inside the borders.
+pub fn panels_overlay_rect(area: Rect) -> Rect {
+    let width = ((area.width as u32 * 60 / 100) as u16)
+        .max(1)
+        .min(area.width.max(1));
+    let height = ((area.height as u32 * 35 / 100) as u16)
+        .max(9)
+        .min(area.height);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
 }
 
 fn pane_at(layout: LayoutAreas, pos: Position) -> Option<Pane> {
@@ -2242,16 +2809,117 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let layout = compute_layout(area);
-    draw_files(frame, app, layout.files);
-    draw_preview(frame, app, layout.preview);
-    draw_graph(frame, app, layout.graph);
-    draw_backlinks(frame, app, layout.backlinks);
+    let visible = app.visible_panels();
+    let layout = compute_layout_with(area, &visible, app.maximized_panel);
+    if layout.files.width > 0 && layout.files.height > 0 {
+        draw_files(frame, app, layout.files);
+    }
+    if layout.preview.width > 0 && layout.preview.height > 0 {
+        draw_preview(frame, app, layout.preview);
+    }
+    if layout.graph.width > 0 && layout.graph.height > 0 {
+        draw_graph(frame, app, layout.graph);
+    }
+    if layout.backlinks.width > 0 && layout.backlinks.height > 0 {
+        draw_backlinks(frame, app, layout.backlinks);
+    }
     draw_status(frame, app, layout.status);
 
     if let Some(overlay) = app.overlay.clone() {
         draw_overlay(frame, app, area, overlay);
     }
+}
+
+/// Truncate to a *display-width* budget (CJK chars count 2, etc.), adding
+/// an ellipsis (width 1, reserved from the budget) when anything is cut.
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in s.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + char_width + 1 > max_width {
+            break;
+        }
+        out.push(ch);
+        width += char_width;
+    }
+    out.push('…');
+    out
+}
+
+/// Fit `base + suffix` into a pane's title area. When the "[z] [E]" controls
+/// are drawn the budget is `width - 9` display cells; the suffix (the
+/// maximized indicator) is preserved by truncating only the base into the
+/// remaining budget. Only when the suffix alone exceeds the budget
+/// (extremely narrow panes) is the combined string truncated.
+fn fit_pane_title(base: &str, suffix: &str, area: Rect) -> String {
+    if !title_controls_drawn(area) {
+        return format!("{base}{suffix}");
+    }
+    let budget = area.width.saturating_sub(9) as usize;
+    let suffix_width = UnicodeWidthStr::width(suffix);
+    let base_budget = budget.saturating_sub(suffix_width);
+    let fitted = format!("{}{suffix}", truncate_to_width(base, base_budget));
+    if UnicodeWidthStr::width(fitted.as_str()) <= budget {
+        fitted
+    } else {
+        truncate_to_width(&fitted, budget)
+    }
+}
+
+/// Pane title for `area`: maximized suffix applied first, then width-fit so
+/// the "[z] [E]" controls (right-aligned, ~8 cells incl. corner) never
+/// overwrite it and the suffix survives truncation where it fits.
+fn pane_title(app: &App, pane: Pane, base: String, area: Rect) -> String {
+    let suffix = if app.maximized_panel == Some(pane) {
+        " [MAX:z restore]"
+    } else {
+        ""
+    };
+    fit_pane_title(&base, suffix, area)
+}
+
+/// Clickable "[z]"/"[E]" controls on a pane's title bar (v1.1 §3.5).
+fn draw_title_controls(frame: &mut Frame, app: &App, area: Rect, pane: Pane) {
+    if !title_controls_drawn(area) {
+        return;
+    }
+    let single_visible = app.visible_panels().len() <= 1;
+    let is_maximized = app.maximized_panel == Some(pane);
+    let maximize_style = if single_visible {
+        Style::default().fg(Color::DarkGray)
+    } else if is_maximized {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let edit_style = if app.edit_target_for(pane).is_some() {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let line = Line::from(vec![
+        Span::styled("[z]", maximize_style),
+        Span::raw(" "),
+        Span::styled("[E]", edit_style),
+    ]);
+    let rect = Rect {
+        x: title_controls_origin(area),
+        y: area.y,
+        width: 7,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(line), rect);
 }
 
 fn pane_block(title: &str, focused: bool) -> Block<'_> {
@@ -2306,8 +2974,9 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect()
     };
+    let title = pane_title(app, Pane::Files, "Files".to_string(), area);
     let list = List::new(items)
-        .block(pane_block("Files", focused))
+        .block(pane_block(&title, focused))
         .highlight_style(
             Style::default()
                 .bg(Color::Blue)
@@ -2316,6 +2985,7 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_symbol("> ");
     frame.render_stateful_widget(list, area, &mut app.files_state);
+    draw_title_controls(frame, app, area, Pane::Files);
 }
 
 fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -2342,10 +3012,12 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ))]
     };
+    let title = pane_title(app, Pane::Preview, title, area);
     let p = Paragraph::new(text)
         .block(pane_block(&title, focused))
         .wrap(Wrap { trim: false });
     frame.render_widget(p, area);
+    draw_title_controls(frame, app, area, Pane::Preview);
 }
 
 fn draw_backlinks(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -2369,16 +3041,30 @@ fn draw_backlinks(frame: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect()
     };
+    let title = pane_title(
+        app,
+        Pane::Backlinks,
+        "Backlinks (linked mentions)".to_string(),
+        area,
+    );
     let list = List::new(items)
-        .block(pane_block("Backlinks (linked mentions)", focused))
+        .block(pane_block(&title, focused))
         .highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
         .highlight_symbol("> ");
     frame.render_stateful_widget(list, area, &mut app.backlinks_state);
+    draw_title_controls(frame, app, area, Pane::Backlinks);
 }
 
 fn draw_graph(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Pane::Graph;
     app.graph_last_area = area;
+    if app.graph_needs_initial_fit {
+        // First on-screen Graph pane: frame once against the real rect.
+        // `rebuild_graph` cannot do this before the first draw (no layout
+        // exists yet), and hide/show must not re-arm it.
+        app.graph_needs_initial_fit = false;
+        app.graph_auto_fit();
+    }
     let snap = app.graph_sim.snapshot();
     let title = format!(
         "Graph [{} {} depth={} dir={} unl={} orphans={} labels={} cluster={}]",
@@ -2402,9 +3088,11 @@ fn draw_graph(frame: &mut Frame, app: &mut App, area: Rect) {
         if app.graph_show_labels { "on" } else { "off" },
         app.graph_cluster.label(),
     );
+    let title = pane_title(app, Pane::Graph, title, area);
     let block = pane_block(&title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    draw_title_controls(frame, app, area, Pane::Graph);
 
     if inner.width < 4 || inner.height < 2 {
         return;
@@ -2629,13 +3317,33 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         format!(" | {}", app.status)
     };
-    let line = format!(" {vault} | files:{files} links:{links} selected:{selected}{watcher}{msg}");
+    let focus_label = app.focus.label();
+    let max_label = match app.maximized_panel {
+        Some(pane) => format!(" max:{}", pane.label()),
+        None => String::new(),
+    };
+    let hidden_count = app.hidden_panels.len();
+    let hidden_label = if hidden_count > 0 {
+        format!(" hidden:{hidden_count}")
+    } else {
+        String::new()
+    };
+    let line = format!(
+        " {vault} | files:{files} links:{links} selected:{selected}{watcher} | focus:{focus_label}{max_label}{hidden_label} | z:max E:edit v:panels{msg}"
+    );
     let style = if app.status_is_error {
         Style::default().fg(Color::Black).bg(Color::Yellow)
     } else {
         Style::default().fg(Color::Black).bg(Color::Gray)
     };
     frame.render_widget(Paragraph::new(line).style(style), area);
+    // Clickable Panels control, right-aligned so it stays reachable even
+    // when the info text above is truncated on narrow terminals.
+    let panels_style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    frame.render_widget(
+        Paragraph::new("[Panels]").style(panels_style),
+        status_panels_rect(area),
+    );
 }
 
 fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, overlay: Overlay) {
@@ -2654,7 +3362,16 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, overlay: Overlay) {
                 )),
                 Line::from(""),
                 Line::from(
-                    "Global: Tab/Shift+Tab focus panes | Ctrl+Space quick open (Ctrl+P fallback) | r rescan | q quit | Esc cancels transient",
+                    "Global: Tab/Shift+Tab focus panes (skips hidden) | Ctrl+Space quick open (Ctrl+P fallback) | r rescan | q quit | Esc cancels transient",
+                ),
+                Line::from(
+                    "Layout: z maximize/restore focused panel (Tab cycles while maximized) | v Panels overlay, 1-4 toggle Files/Preview/Graph/Backlinks",
+                ),
+                Line::from(
+                    "Edit: E edits the active panel's note (Files row, Preview note, Graph node, Backlinks row); no target = status message only",
+                ),
+                Line::from(
+                    "Mouse: title-bar [z] maximize/restore and [E] edit per pane | status-line [Panels] opens panel overlay (rows clickable)",
                 ),
                 Line::from(
                     "Files: j/k or arrows, gg/G, Ctrl-d/u, Enter open, Space/Enter toggles dir, mouse click/double-click",
@@ -2787,6 +3504,47 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, overlay: Overlay) {
                 chunks[2],
             );
         }
+        Overlay::Panels { message } => {
+            let popup = panels_overlay_rect(area);
+            frame.render_widget(Clear, popup);
+            let mut lines: Vec<Line> = Vec::new();
+            for pane in ALL_PANES {
+                let visible = app.is_visible(pane);
+                let mark = if visible { "x" } else { " " };
+                let mut text = format!("{}. [{}] {}", pane.index() + 1, mark, pane.label());
+                if !visible {
+                    text.push_str(" (hidden)");
+                }
+                if app.maximized_panel == Some(pane) {
+                    text.push_str(" [maximized]");
+                }
+                if app.focus == pane && visible {
+                    text.push_str(" [focused]");
+                }
+                lines.push(Line::from(text));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from("1-4 toggle visibility | Esc/q close"));
+            if let Some(message) = &message {
+                lines.push(Line::styled(
+                    message.clone(),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title("Panels (toggle visibility)"),
+                    )
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
         Overlay::ConfirmCreate { display, path, .. } => {
             let popup = centered_rect(70, 25, area);
             frame.render_widget(Clear, popup);
@@ -2899,6 +3657,217 @@ mod tests {
             selected_row.map(|r| &r.kind),
             Some(FileRowKind::Note { id }) if id == "dir2/note3.md"
         ));
+    }
+
+    fn area(width: u16, height: u16) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    fn visible_set(panes: &[Pane]) -> BTreeSet<Pane> {
+        panes.iter().copied().collect()
+    }
+
+    #[test]
+    fn layout_all_visible_matches_original_proportions() {
+        let layout = compute_layout_with(area(100, 31), &visible_set(&ALL_PANES), None);
+        assert_eq!(layout.files.width, 22);
+        assert_eq!(layout.preview.width, 43);
+        assert_eq!(layout.graph.width, 35);
+        assert_eq!(layout.graph.height + layout.backlinks.height, 30);
+        assert_eq!(layout.status.height, 1);
+    }
+
+    #[test]
+    fn layout_hidden_panes_leave_no_gap_or_zero_size_visible() {
+        // Every non-empty visibility combination at supported sizes
+        // (including the minimum 40x12 and an odd 41x13): visible panes are
+        // non-zero and tile the main area without gaps or overlaps.
+        for (w, h) in [(120u16, 40u16), (40, 12), (41, 13)] {
+            for mask in 1u8..16 {
+                let visible: BTreeSet<Pane> = ALL_PANES
+                    .into_iter()
+                    .filter(|pane| mask & (1 << pane.index()) != 0)
+                    .collect();
+                let layout = compute_layout_with(area(w, h), &visible, None);
+                let mut covered: BTreeSet<(u16, u16)> = BTreeSet::new();
+                for pane in ALL_PANES {
+                    let rect = layout.area_for(pane);
+                    if visible.contains(&pane) {
+                        assert!(
+                            rect.width > 0 && rect.height > 0,
+                            "{w}x{h} mask {mask} pane {pane:?} zero-size"
+                        );
+                        for y in rect.y..rect.y + rect.height {
+                            for x in rect.x..rect.x + rect.width {
+                                assert!(
+                                    covered.insert((x, y)),
+                                    "{w}x{h} mask {mask} overlap at {x},{y}"
+                                );
+                            }
+                        }
+                    } else {
+                        assert_eq!(
+                            rect,
+                            Rect::default(),
+                            "{w}x{h} mask {mask} pane {pane:?} not removed"
+                        );
+                    }
+                }
+                assert_eq!(
+                    covered.len(),
+                    w as usize * (h - 1) as usize,
+                    "{w}x{h} mask {mask} main area not fully tiled"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn title_control_rects_inside_pane_or_absent_at_minimum_size() {
+        // At 40x12 some panes are narrower than the drawing predicate:
+        // their rects must be empty (inert), never partially outside.
+        let layout = compute_layout(area(40, 12));
+        for pane in ALL_PANES {
+            let pane_area = layout.area_for(pane);
+            for rect in [title_maximize_rect(pane_area), title_edit_rect(pane_area)] {
+                if rect == Rect::default() {
+                    assert!(
+                        !title_controls_drawn(pane_area),
+                        "{pane:?} empty rect but controls drawn at {pane_area:?}"
+                    );
+                } else {
+                    assert!(title_controls_drawn(pane_area), "{pane:?}");
+                    assert!(
+                        rect.x >= pane_area.x
+                            && rect.y >= pane_area.y
+                            && rect.x + rect.width <= pane_area.x + pane_area.width
+                            && rect.y + rect.height <= pane_area.y + pane_area.height,
+                        "{pane:?} rect {rect:?} escapes pane {pane_area:?}"
+                    );
+                    assert_eq!(rect.y, pane_area.y);
+                }
+            }
+        }
+        // A too-narrow pane (width < 10) draws nothing and hits nothing.
+        let narrow = Rect {
+            x: 3,
+            y: 2,
+            width: 9,
+            height: 5,
+        };
+        assert_eq!(title_maximize_rect(narrow), Rect::default());
+        assert_eq!(title_edit_rect(narrow), Rect::default());
+        let short = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 1,
+        };
+        assert_eq!(title_maximize_rect(short), Rect::default());
+        assert_eq!(title_edit_rect(short), Rect::default());
+    }
+
+    #[test]
+    fn pane_title_fits_width_budget_and_keeps_max_suffix() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 5,
+        };
+        let budget = 40 - 9;
+        let long_graph =
+            "Graph [local live depth=2 dir=both unl=off orphans=off labels=off cluster=tag]";
+        let fitted = fit_pane_title(long_graph, " [MAX:z restore]", area);
+        assert!(
+            fitted.ends_with(" [MAX:z restore]"),
+            "suffix lost: {fitted:?}"
+        );
+        assert!(
+            UnicodeWidthStr::width(fitted.as_str()) <= budget,
+            "over budget: {fitted:?}"
+        );
+        // CJK base: display width, not char count, decides truncation.
+        let cjk_base = format!("Preview - {}", "\u{30db}".repeat(20));
+        let fitted = fit_pane_title(&cjk_base, " [MAX:z restore]", area);
+        assert!(
+            fitted.ends_with(" [MAX:z restore]"),
+            "suffix lost: {fitted:?}"
+        );
+        assert!(
+            UnicodeWidthStr::width(fitted.as_str()) <= budget,
+            "over budget: {fitted:?}"
+        );
+        // Without a suffix the long title still fits the budget.
+        let fitted = fit_pane_title(long_graph, "", area);
+        assert!(UnicodeWidthStr::width(fitted.as_str()) <= budget);
+    }
+
+    #[test]
+    fn layout_maximized_pane_fills_main_and_hiding_right_pane_reflows() {
+        let layout =
+            compute_layout_with(area(100, 31), &visible_set(&ALL_PANES), Some(Pane::Graph));
+        assert_eq!(
+            layout.graph,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 30
+            }
+        );
+        assert_eq!(layout.files, Rect::default());
+
+        // Only Graph in the right column: full right-column height + width
+        // freed by hiding Preview goes to Files/Graph.
+        let visible = visible_set(&[Pane::Files, Pane::Graph]);
+        let layout = compute_layout_with(area(100, 31), &visible, None);
+        assert_eq!(layout.graph.height, 30);
+        assert_eq!(layout.backlinks, Rect::default());
+        assert_eq!(layout.files.width + layout.graph.width, 100);
+    }
+
+    #[test]
+    fn focus_cycling_skips_hidden_and_wraps() {
+        let visible = visible_set(&[Pane::Files, Pane::Graph]);
+        assert_eq!(next_visible_pane(Pane::Files, &visible), Pane::Graph);
+        assert_eq!(next_visible_pane(Pane::Graph, &visible), Pane::Files);
+        assert_eq!(prev_visible_pane(Pane::Files, &visible), Pane::Graph);
+        let single = visible_set(&[Pane::Preview]);
+        assert_eq!(next_visible_pane(Pane::Preview, &single), Pane::Preview);
+        assert_eq!(prev_visible_pane(Pane::Preview, &single), Pane::Preview);
+    }
+
+    #[test]
+    fn toggle_visibility_guards_last_panel_and_moves_focus() {
+        let mut hidden = BTreeSet::new();
+        let mut focus = Pane::Preview;
+        let mut maximized = Some(Pane::Preview);
+        // Hiding focused + maximized Preview: focus moves to next visible
+        // (Graph), maximize ends.
+        toggle_panel_visibility_in_set(&mut hidden, &mut focus, &mut maximized, Pane::Preview)
+            .expect("hide preview");
+        assert_eq!(focus, Pane::Graph);
+        assert_eq!(maximized, None);
+        // Hide everything else down to one visible panel, then guard fires.
+        for pane in [Pane::Graph, Pane::Backlinks] {
+            toggle_panel_visibility_in_set(&mut hidden, &mut focus, &mut maximized, pane)
+                .expect("hide");
+        }
+        assert_eq!(focus, Pane::Files);
+        let err =
+            toggle_panel_visibility_in_set(&mut hidden, &mut focus, &mut maximized, Pane::Files);
+        assert!(err.is_err());
+        assert!(visible_pane_set(&hidden).contains(&Pane::Files));
+        // Showing again works and does not move focus.
+        toggle_panel_visibility_in_set(&mut hidden, &mut focus, &mut maximized, Pane::Graph)
+            .expect("show graph");
+        assert_eq!(focus, Pane::Files);
     }
 
     #[test]
