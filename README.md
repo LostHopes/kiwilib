@@ -2,17 +2,18 @@
 
 A terminal personal wiki over plain Markdown files on disk (Obsidian-style `[[wikilinks]]`, `#tags`, YAML frontmatter, backlinks), with realtime updates, an in-app rendered preview, `$EDITOR`-based editing, and a full graph explorer.
 
-> **Status:** work in progress. Phases 1–2 (config, vault indexing/parsing, Markdown preview, navigation, realtime watcher, `$EDITOR` lifecycle) are implemented in `src/`; the full TUI (app shell, panes, graph explorer UI) is not yet implemented; `src/app.rs` is a minimal entry that loads config and opens the vault index. The authoritative product spec is [`docs/specs/SPEC-kiwilib-v1.md`](docs/specs/SPEC-kiwilib-v1.md).
+> **Status:** V1 is implemented, including the full graph explorer UI. The v1.1 delta spec adds panel maximize (`z`), universal edit (`E`), hide/show panels (`v`), and preview list-rendering fixes. The authoritative product spec is [`docs/specs/SPEC-kiwilib-v1.md`](docs/specs/SPEC-kiwilib-v1.md); the v1.1 delta spec is [`docs/specs/SPEC-kiwilib-v1.1.md`](docs/specs/SPEC-kiwilib-v1.1.md).
 
 ## Features (V1 scope)
 
 - **Vault selection** — `--vault <path>` to select a specific vault; otherwise the most recently used ("latest") vault is opened automatically; the vault picker appears only on first run or when the recorded vault is missing/invalid.
 - **Configuration** — TOML only, no settings UI. Global: `~/.config/kiwilib/config.toml`; local: `.kiwilib/config.toml` inside the vault or launch directory. Local overrides global field-by-field.
-- **Realtime updates** — files created/modified/deleted/renamed externally (or by `$EDITOR`) are picked up via a debounced (`watch_debounce_ms = 300`) watcher and re-parsed per file, updating the index, preview, backlinks, and (later) graph without restart.
-- **Preview** — own Markdown renderer over `pulldown-cmark` (ratatui has no Markdown widget): headings, lists, quotes, tables, code blocks (plain code style in this phase; syntax highlighting is a phase 3/4 task), links, tags, wikilink/embed handling, unresolved-link styling, link navigation, scroll/find.
-- **Edit** — launch your `$EDITOR` (config `editor` → `$GIT_EDITOR` → git `core.editor` → `$VISUAL` → `$EDITOR`), with terminal restore/re-init; kiwilib never writes note files while the editor owns them (no-clobber rule).
-- **Graph explorer (planned)** — local graph of the active note at depth 1–2 (default), global view toggle, zoom/pan/drag, tag/direction/depth/unresolved/orphans filters, edge labels (incident to selected node only), clustering colours (tag/folder guaranteed; Louvain only if verified), braille canvas rendering, scaling caps (~500 live physics nodes, static above ~1000).
+- **Realtime updates** — files created/modified/deleted/renamed externally (or by `$EDITOR`) are picked up via a debounced (`watch_debounce_ms = 300`) watcher and re-parsed per file, updating the index, preview, backlinks, and graph without restart.
+- **Preview** — own Markdown renderer over `pulldown-cmark` (ratatui has no Markdown widget): headings, lists, quotes, tables, code blocks (plain code style in this phase; syntax highlighting is a phase 3/4 task), links, tags, wikilink/embed handling, unresolved-link styling, link navigation, scroll/find. Lists and fenced code blocks preserve source blank lines; no phantom list markers.
+- **Edit** — launch your `$EDITOR` from the active pane with `E` (opens `$EDITOR`); `e` still edits from the Preview. Resolution order: config `editor` → `$GIT_EDITOR` → git `core.editor` → `$VISUAL` → `$EDITOR`, with terminal restore/re-init; kiwilib never writes note files while the editor owns them (no-clobber rule).
+- **Graph explorer** — local graph of the active note at depth 1–2 (default), global view toggle, zoom/pan/drag, tag/direction/depth/unresolved/orphans filters, edge labels (incident to selected node only), clustering colours (tag/folder guaranteed; Louvain only if verified), braille canvas rendering, scaling caps (~500 live physics nodes, static above ~1000).
 - **Navigation** — keyboard with Vim defaults (`hjkl`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`, `/`, `q`/`Esc`) plus arrows; mouse support in every pane (click, wheel, drag).
+- **Panel focus (v1.1)** — `z` maximizes the focused panel; `Tab`/`Shift+Tab` cycle visible panes while maximized; `v` opens the Panels overlay to hide/show panels, with `1`–`4` toggling visibility.
 
 ## Installation
 
@@ -29,7 +30,7 @@ cargo build --release
 ```
 
 - Create a vault directory with some `*.md` notes (Obsidian-style), then run kiwilib.
-- Select notes in the files pane, open in preview, follow wikilinks (`Enter` on a link line, or click), edit with `e` (opens `$EDITOR`).
+- Select notes in the files pane, open in preview, follow wikilinks (`Enter` on a link line, or click), edit with `E` (opens `$EDITOR` from the active pane; `e` still edits from Preview).
 - Press `?` in the graph pane for help; `Tab` cycles panes.
 
 ## Configuration
@@ -64,5 +65,6 @@ Vault statistics; web server; UI customization; headless note creation; export t
 ## Specs
 
 - [docs/specs/SPEC-kiwilib-v1.md](docs/specs/SPEC-kiwilib-v1.md) — handoff spec (confirmed decisions, capabilities, keybindings, testing).
+- [docs/specs/SPEC-kiwilib-v1.1.md](docs/specs/SPEC-kiwilib-v1.1.md) — v1.1 delta spec (panel focus, universal edit, panel visibility, list rendering fixes).
 - [docs/specs/capability-map.md](docs/specs/capability-map.md) — capability map.
 - `research/tui-wiki-stack.md` — stack research (stays in `research/`).
